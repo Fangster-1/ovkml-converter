@@ -1,141 +1,205 @@
+import shutil
+import xml.etree.ElementTree as ET
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory, mkdtemp
 
-from ..parsers import OvkmlParser, OvobjParser, OvjsnParser
-from ..writers import KmlWriter, ShpWriter, DxfWriter
-from ..transforms.coordinate_transform import transform_document, out_of_china
 from ..models.geo_objects import CoordType, GeoDocument
+from ..parsers import OvkmlParser, OvobjParser, OvjsnParser
+from ..transforms.coordinate_transform import out_of_china, transform_document
+from ..writers import DxfWriter, KmlWriter, ShpWriter
 
-# 文本类格式：自带坐标系信息，可自动识别（OVKMZ 解压后即 OVKML）
 _AUTO_CRS_EXTS = (".ovkml", ".ovkmz", ".ovjsn")
-# 全部支持的输入扩展名
-SUPPORTED_EXTS = (".ovkml", ".ovkmz", ".ovjsn", ".ovobj")
+SUPPORTED_EXTS = (*_AUTO_CRS_EXTS, ".ovobj")
+_WRITERS = {"kml": KmlWriter, "shp": ShpWriter, "dxf": DxfWriter}
 
 
 def _read_ovkmz_kml(filepath) -> bytes:
-    """OVKMZ 是 ZIP 包，内含一个 doc.kml（OVKML 内容）。返回其字节。"""
-    with zipfile.ZipFile(filepath) as z:
-        names = [n for n in z.namelist() if n.lower().endswith((".kml", ".ovkml"))]
-        if not names:
+    with zipfile.ZipFile(filepath) as archive:
+        entries = [
+            entry for entry in archive.infolist()
+            if not entry.is_dir() and PurePosixPath(entry.filename).suffix.lower() in (".kml", ".ovkml")
+        ]
+        if not entries:
             raise ValueError("OVKMZ 内未找到 KML 文件")
-        return z.read(names[0])
+        canonical = [entry for entry in entries if entry.filename.casefold() == "doc.kml"]
+        if canonical:
+            entries = canonical
+        if len(entries) != 1:
+            raise ValueError("OVKMZ 中有多个 KML 文件，无法确定主文件")
+        return archive.read(entries[0])
 
 
 def parse_input(filepath) -> GeoDocument:
-    """按扩展名把任意奥维输入格式解析为统一的 GeoDocument。"""
-    ext = Path(filepath).suffix.lower()
-    stem = Path(filepath).stem
-    if ext == ".ovkml":
-        return OvkmlParser().parse(filepath)
+    """解析四种奥维输入格式，返回统一的地理要素。"""
+    path = Path(filepath)
+    ext = path.suffix.lower()
     if ext == ".ovkmz":
-        return OvkmlParser().parse_string(_read_ovkmz_kml(filepath), stem)
-    if ext == ".ovjsn":
-        return OvjsnParser().parse(filepath)
-    if ext == ".ovobj":
-        return OvobjParser().parse(filepath)
-    raise ValueError(f"不支持的格式: {ext}")
+        return OvkmlParser().parse_string(_read_ovkmz_kml(path), path.stem)
+    parsers = {".ovkml": OvkmlParser, ".ovjsn": OvjsnParser, ".ovobj": OvobjParser}
+    parser = parsers.get(ext)
+    if parser is None:
+        raise ValueError(f"不支持的格式: {ext}")
+    return parser().parse(path)
 
 
-def resolve_source_crs(filepath, parsed_doc, ovobj_src_crs, sibling_files):
-    ext = Path(filepath).suffix.lower()
-    if ext in _AUTO_CRS_EXTS:
+def resolve_source_crs(filepath, parsed_doc, ovobj_src_crs, sibling_files=None):
+    source = Path(filepath)
+    if source.suffix.lower() in _AUTO_CRS_EXTS:
         if parsed_doc.coord_type != CoordType.UNKNOWN:
             return parsed_doc.coord_type
         return ovobj_src_crs
 
-    # OVOBJ 不含坐标系：先找同名文本格式兜底，再回落到手动设置
-    stem = Path(filepath).stem
-    for sf in sibling_files or []:
-        sp = Path(sf)
-        if sp.suffix.lower() in _AUTO_CRS_EXTS and sp.stem == stem and sp.exists():
-            crs = _try_detect(str(sp))
-            if crs is not None:
-                return crs
-    for e in _AUTO_CRS_EXTS:
-        cand = Path(filepath).with_suffix(e)
-        if cand.exists():
-            crs = _try_detect(str(cand))
-            if crs is not None:
-                return crs
-    return ovobj_src_crs
-
-
-def _try_detect(filepath):
     try:
-        doc = parse_input(filepath)
-        if doc.coord_type != CoordType.UNKNOWN:
-            return doc.coord_type
-    except Exception:
-        pass
-    return None
+        siblings = source.parent.iterdir()
+        candidates = sorted(
+            (path for path in siblings
+             if path.stem.casefold() == source.stem.casefold()
+             and path.suffix.lower() in _AUTO_CRS_EXTS and path.is_file()),
+            key=lambda path: (_AUTO_CRS_EXTS.index(path.suffix.lower()), path.name),
+        )
+    except OSError:
+        return ovobj_src_crs
+    detected = {crs for path in candidates if (crs := detect_input_crs(path)) is not None}
+    return next(iter(detected)) if len(detected) == 1 else ovobj_src_crs
 
 
 def detect_input_crs(filepath):
-    """文本类格式（OVKML/OVKMZ/OVJSN）返回检测到的坐标系；OVOBJ 或失败返回 None。
-
-    供 UI 在添加文件时自动回填"输入坐标系"下拉用。
-    """
+    """返回文本格式中统一且已标注的源坐标系。"""
     if Path(filepath).suffix.lower() not in _AUTO_CRS_EXTS:
         return None
-    return _try_detect(filepath)
+    try:
+        coord_type = parse_input(filepath).coord_type
+    except (OSError, ValueError, ET.ParseError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        return None
+    return coord_type if coord_type != CoordType.UNKNOWN else None
 
 
 def _stamp_source(doc: GeoDocument, src: CoordType, override_all: bool) -> None:
-    for folder in doc.folders:
-        for obj in folder.objects:
-            if override_all or obj.coord_type == CoordType.UNKNOWN:
-                obj.coord_type = src
+    for obj in doc.get_all_objects():
+        if override_all or obj.coord_type == CoordType.UNKNOWN:
+            obj.coord_type = src
     doc.coord_type = src
 
 
 def _crs_class(crs: CoordType):
-    if crs in (CoordType.WGS84, CoordType.CGCS2000):
-        return "wgs"
-    return crs
+    return CoordType.WGS84 if crs == CoordType.CGCS2000 else crs
 
 
-def _any_in_china(doc: GeoDocument) -> bool:
-    for folder in doc.folders:
-        for obj in folder.objects:
-            for p in obj.coordinates:
-                if not out_of_china(p.lon, p.lat):
-                    return True
-    return False
+def batch_output_names(files):
+    """为同一批次的同名文件分配稳定的输出文件名。"""
+    files = [Path(file) for file in files]
+    reserved = {file.name.casefold() for file in files}
+    names = {}
+    used = set()
+    suffixes = {}
+    for file in files:
+        if file in names:
+            continue
+        name = file.name
+        key = name.casefold()
+        if key in used:
+            index = suffixes.get(key, 2)
+            while True:
+                name = f"{file.stem}_{index}{file.suffix}"
+                if name.casefold() not in reserved and name.casefold() not in used:
+                    break
+                index += 1
+            suffixes[key] = index + 1
+        names[file] = name
+        used.add(name.casefold())
+    return names
 
 
-def convert_file(filepath, target_crs, ovobj_src_crs, formats, out_dir, sibling_files=None):
-    ext = Path(filepath).suffix.lower()
-    doc = parse_input(filepath)
+def _publish_outputs(stage: Path, out: Path):
+    """先暂存旧文件，发布失败时恢复之前的输出。"""
+    files = sorted(stage.iterdir())
+    backup = Path(mkdtemp(dir=out, prefix=".ovconvert-backup-"))
+    published = []
+    try:
+        for path in files:
+            destination = out / path.name
+            if destination.is_dir():
+                raise IsADirectoryError(f"输出文件名已被文件夹占用：{destination.name}")
+            if destination.exists() or destination.is_symlink():
+                destination.replace(backup / path.name)
+        for path in files:
+            destination = out / path.name
+            path.replace(destination)
+            published.append(destination)
+    except OSError:
+        try:
+            for destination in published:
+                previous = backup / destination.name
+                if not (previous.exists() or previous.is_symlink()):
+                    destination.unlink()
+            for path in backup.iterdir():
+                path.replace(out / path.name)
+            backup.rmdir()
+        except OSError as exc:
+            raise OSError(f"无法完全恢复输出文件，已有文件备份保留在 {backup}") from exc
+        raise
+    else:
+        shutil.rmtree(backup)
 
-    if ext == ".ovobj" and doc.get_object_count() == 0:
-        raise ValueError(
-            "OVOBJ 仅支持点对象；线/面坐标为奥维私有压缩编码无法可靠还原。"
-            "请改用同名的 OVKML / OVKMZ / OVJSN 文件转换线/面数据")
 
-    src = resolve_source_crs(filepath, doc, ovobj_src_crs, sibling_files)
-    _stamp_source(doc, src, override_all=(ext == ".ovobj"))
+def convert_file(filepath, target_crs, ovobj_src_crs, formats, out_dir,
+                 sibling_files=None, *, output_names=None):
+    """转换单个文件，全部写入器成功后再发布输出。"""
+    source = Path(filepath)
+    formats = tuple(dict.fromkeys(formats))
+    if not formats or any(fmt not in _WRITERS for fmt in formats):
+        raise ValueError("请选择 KML、SHP 或 DXF 输出格式")
+    doc = parse_input(source)
+    objects = doc.get_all_objects()
+    if not objects:
+        if source.suffix.lower() == ".ovobj":
+            raise ValueError("OVOBJ 仅能识别部分点对象。请改用 OVKML / OVKMZ / OVJSN 转换线、面或其他数据")
+        raise ValueError("输入文件没有可转换的点、线或面")
 
-    in_china = _any_in_china(doc)
-    out_doc = transform_document(doc, target_crs)
-    effective_target = src if target_crs == CoordType.UNKNOWN else target_crs
+    fallback = resolve_source_crs(source, doc, ovobj_src_crs, sibling_files)
+    _stamp_source(doc, fallback, override_all=False)
+    source_crs = {obj.coord_type for obj in objects}
+    if CoordType.UNKNOWN in source_crs:
+        raise ValueError("无法识别部分要素的源坐标系，请指定输入坐标系")
+    doc.coord_type = doc.infer_coord_type()
 
-    # 输出名带源扩展名后缀（如 测试点.ovkml.kml），避免同一份数据的多种格式
-    # （.ovkml/.ovkmz/.ovjsn/.ovobj）输出同名文件互相覆盖。
-    suffix = Path(filepath).suffix          # 含点，如 ".ovkml"
-    base = Path(filepath).stem + suffix     # 如 "测试点.ovkml"
+    output_crs = {
+        fmt: CoordType.WGS84 if fmt == "kml" else (
+            doc.coord_type if target_crs == CoordType.UNKNOWN else target_crs
+        )
+        for fmt in formats
+    }
+    if CoordType.UNKNOWN in output_crs.values():
+        raise ValueError("输入包含不同的坐标系，请为 SHP 或 DXF 选择统一的输出坐标系")
+
+    if output_names is None:
+        output_names = batch_output_names(sibling_files or ())
+    base = output_names.get(source, source.name)
+    if Path(base).name != base or base in (".", ".."):
+        raise ValueError("输出文件名无效")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    if "kml" in formats:
-        KmlWriter().write(out_doc, str(out / f"{base}.kml"))
-    if "shp" in formats:
-        ShpWriter().write(out_doc, str(out / f"{base}.shp"))
-    if "dxf" in formats:
-        DxfWriter().write(out_doc, str(out / f"{base}.dxf"))
+    docs = {doc.coord_type: doc}
+    with TemporaryDirectory(dir=out, prefix=".ovconvert-") as directory:
+        stage = Path(directory)
+        for fmt, coord_type in output_crs.items():
+            if coord_type not in docs:
+                docs[coord_type] = transform_document(doc, coord_type)
+            _WRITERS[fmt]().write(docs[coord_type], stage / f"{base}.{fmt}")
+        _publish_outputs(stage, out)
 
-    needs_offset = (target_crs != CoordType.UNKNOWN
-                    and _crs_class(src) != _crs_class(effective_target))
+    offsets = {_crs_class(coord_type) for coord_type in output_crs.values()}
+    skipped = any(
+        offsets - {_crs_class(obj.coord_type)}
+        and any(out_of_china(point.lon, point.lat)
+                for ring in (obj.coordinates, *obj.inner_rings) for point in ring)
+        for obj in objects
+    )
+    target = set(output_crs.values())
     return {
-        "source_crs": src,
-        "target_crs": effective_target,
-        "out_of_china": (needs_offset and not in_china),
+        "source_crs": doc.coord_type,
+        "target_crs": next(iter(target)) if len(target) == 1 else CoordType.UNKNOWN,
+        "output_crs": output_crs,
+        "out_of_china": skipped,
     }

@@ -29,7 +29,6 @@ def test_folder_field_present(tmp_path):
 
 
 def test_attributes_written_to_dbf(tmp_path):
-    # 对象 attributes 应作为 DBF 字段写出，从而在 GIS 属性表中显示
     obj = GeoObject(name="p1", geo_type=GeoType.POINT,
                     coordinates=[GeoPoint(lon=101.1, lat=25.4)],
                     coord_type=CoordType.CGCS2000,

@@ -12,14 +12,12 @@ def test_ovobj_point_extracts_three_points():
     objs = doc.get_all_objects()
     assert len(objs) == 3
     assert all(o.geo_type == GeoType.POINT for o in objs)
-    # 首点应与 OVKML 真值一致（纬,经）
     c = objs[0].coordinates[0]
     assert abs(c.lat - 29.67552520) < 1e-6
     assert abs(c.lon - 100.27230263) < 1e-6
 
 
 def test_ovobj_point_extracts_icon_attributes():
-    """图标 ID 存于坐标 lat double 后偏移 +20 处的小端 int32，应被提取为 OvAttr。"""
     doc = OvobjParser().parse(str(FIX / "测试点.ovobj"))
     objs = doc.get_all_objects()
     assert len(objs) == 3
@@ -41,7 +39,6 @@ def test_ovobj_point_matches_ovkml_coordinates():
 
 
 def test_ovobj_line_yields_no_points():
-    # 线/面 OVOBJ 坐标为非标准编码，提取不到点
     doc = OvobjParser().parse(str(FIX / "CAD多段线.ovobj"))
     assert doc.get_object_count() == 0
 

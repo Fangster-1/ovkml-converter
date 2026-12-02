@@ -6,8 +6,6 @@ from ovkml_converter.models.geo_objects import CoordType, GeoType
 FIX = Path(__file__).parent / "fixtures"
 
 
-# ---------- OVJSN ----------
-
 def test_ovjsn_point():
     doc = OvjsnParser().parse(str(FIX / "测试点.ovjsn"))
     objs = doc.get_all_objects()
@@ -19,7 +17,6 @@ def test_ovjsn_point():
 
 
 def test_ovjsn_extracts_attribute_table():
-    # 奥维记录的属性表内容（ObjID/修改时间/创建时间）应被提取，供 GIS 属性表显示
     objs = OvjsnParser().parse(str(FIX / "测试点.ovjsn")).get_all_objects()
     a = objs[0].attributes
     assert a["ObjID"] == "464016062"
@@ -38,13 +35,11 @@ def test_ovjsn_polygon():
     objs = OvjsnParser().parse(str(FIX / "多边形.ovjsn")).get_all_objects()
     assert len(objs) == 1
     assert objs[0].geo_type == GeoType.POLYGON
-    assert len(objs[0].coordinates) == 4  # OVJSN 不闭合，4 个顶点
+    assert len(objs[0].coordinates) == 5
+    assert objs[0].coordinates[0] == objs[0].coordinates[-1]
 
-
-# ---------- OVKMZ ----------
 
 def test_ovkmz_equals_ovkml():
-    # OVKMZ 是 OVKML 的 zip，解析结果应与 OVKML 完全一致
     for stem in ("测试点", "CAD多段线", "多边形"):
         kml = parse_input(str(FIX / f"{stem}.ovkml"))
         kmz = parse_input(str(FIX / f"{stem}.ovkmz"))
@@ -61,8 +56,6 @@ def test_ovkmz_line_geometry():
     assert len(objs[0].coordinates) == 5
 
 
-# ---------- 跨格式一致性 ----------
-
 def test_line_coords_consistent_across_formats():
     def coords(path):
         objs = parse_input(path).get_all_objects()
@@ -71,4 +64,4 @@ def test_line_coords_consistent_across_formats():
 
     kml = coords(str(FIX / "CAD多段线.ovkml"))
     ovjsn = coords(str(FIX / "CAD多段线.ovjsn"))
-    assert kml == ovjsn  # OVKML 与 OVJSN 的线坐标逐点一致
+    assert kml == ovjsn

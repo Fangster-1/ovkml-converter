@@ -15,13 +15,13 @@ def _doc():
 def test_has_acadver(tmp_path):
     out = tmp_path / "o.dxf"
     DxfWriter().write(_doc(), str(out))
-    text = out.read_text(encoding="utf-8")
+    text = out.read_text(encoding="gbk")
     assert "$ACADVER" in text
 
 
 def test_layer_table_defines_folder(tmp_path):
     out = tmp_path / "o.dxf"
     DxfWriter().write(_doc(), str(out))
-    text = out.read_text(encoding="utf-8")
+    text = out.read_text(encoding="gbk")
     assert "TABLE\n2\nLAYER" in text
     assert "0\nLAYER\n2\n线路A" in text

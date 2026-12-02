@@ -1,17 +1,13 @@
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
 import threading
+import tkinter as tk
 from pathlib import Path
+from queue import Empty, Queue
+from tkinter import filedialog, messagebox, ttk
 
-import sys
-sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+from ..convert.conversion_service import SUPPORTED_EXTS, batch_output_names, convert_file
+from ..models.geo_objects import CoordType
 
-from ovkml_converter.convert.conversion_service import convert_file, detect_input_crs
-from ovkml_converter.models.geo_objects import CoordType
-
-# 输出（目标）坐标系候选：首项"与输入坐标系一致"为默认，表示不转换
 CRS_LABELS = ["与输入坐标系一致", "WGS84", "CGCS2000", "GCJ02", "BD09"]
-# 输入（原）坐标系候选：均为具体坐标系，无"一致"项
 INPUT_CRS_LABELS = ["CGCS2000", "WGS84", "GCJ02", "BD09"]
 _LABEL_TO_CRS = {
     "与输入坐标系一致": CoordType.UNKNOWN,
@@ -26,11 +22,6 @@ def label_to_crs(label: str) -> CoordType:
     return _LABEL_TO_CRS.get(label, CoordType.UNKNOWN)
 
 
-def crs_to_label(crs: CoordType) -> str:
-    """把具体坐标系映射回输入下拉的标签；非具体值回落 CGCS2000。"""
-    return crs.value if crs.value in INPUT_CRS_LABELS else "CGCS2000"
-
-
 class MainWindow:
     def __init__(self):
         self.root = tk.Tk()
@@ -40,8 +31,10 @@ class MainWindow:
 
         self.files = []
         self.worker = None
+        self.events = Queue()
 
         self._build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
 
     def _build_ui(self):
         toolbar = ttk.Frame(self.root)
@@ -76,21 +69,19 @@ class MainWindow:
         crs_row = ttk.Frame(crs_frame)
         crs_row.pack(fill=tk.X, padx=5, pady=(4, 0))
 
-        # 输入（原）坐标系——放左侧；OVKML 自动检测回填，OVOBJ 手动设置
-        ttk.Label(crs_row, text="输入坐标系:").pack(side=tk.LEFT, padx=(5, 2))
+        ttk.Label(crs_row, text="未标注时使用").pack(side=tk.LEFT, padx=(5, 2))
         self.input_crs_var = tk.StringVar(value="CGCS2000")
         ttk.Combobox(crs_row, textvariable=self.input_crs_var,
                      values=INPUT_CRS_LABELS, state="readonly", width=12).pack(side=tk.LEFT, padx=2)
 
-        # 输出（目标）坐标系——放右侧；默认"与输入坐标系一致"
-        ttk.Label(crs_row, text="输出坐标系:").pack(side=tk.LEFT, padx=(24, 2))
+        ttk.Label(crs_row, text="SHP / DXF 输出").pack(side=tk.LEFT, padx=(24, 2))
         self.target_crs_var = tk.StringVar(value=CRS_LABELS[0])
         ttk.Combobox(crs_row, textvariable=self.target_crs_var,
                      values=CRS_LABELS, state="readonly", width=16).pack(side=tk.LEFT, padx=2)
 
         ttk.Label(crs_frame,
-                  text="提示：输出坐标系默认与输入保持一致；如需纠偏可自行选择目标坐标系。"
-                       "OVKML/OVKMZ/OVJSN 会自动识别输入坐标系，OVOBJ 请手动设置输入坐标系。",
+                  text="转换时读取文件的坐标系标记。OVOBJ 优先参考同目录同名文件。"
+                       "标准 KML 固定输出 WGS84。",
                   foreground="gray", wraplength=600, justify=tk.LEFT).pack(
             fill=tk.X, padx=8, pady=(2, 4))
 
@@ -102,13 +93,11 @@ class MainWindow:
         ttk.Entry(dir_frame, textvariable=self.output_dir_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         ttk.Button(dir_frame, text="浏览...", command=self.browse_output).pack(side=tk.LEFT)
 
-        # 以下控件用 side=BOTTOM 逆序钉在窗口底部，确保无论窗口高度如何，
-        # "开始转换"按钮始终可见（中间的文件列表会自动让出空间）。
         ttk.Separator(self.root, orient=tk.HORIZONTAL).pack(side=tk.BOTTOM, fill=tk.X, padx=10)
 
         btn_frame = ttk.Frame(self.root)
         btn_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=10)
-        ttk.Button(btn_frame, text="退出", command=self.root.quit).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(btn_frame, text="退出", command=self._close).pack(side=tk.RIGHT, padx=5)
         self.convert_btn = ttk.Button(btn_frame, text="开始转换", command=self.start_convert)
         self.convert_btn.pack(side=tk.RIGHT, padx=5)
 
@@ -121,37 +110,27 @@ class MainWindow:
     def add_files(self):
         files = filedialog.askopenfilenames(
             title="选择文件",
-            filetypes=[("奥维文件", "*.ovkml *.ovkmz *.ovjsn *.ovobj"), ("所有文件", "*.*")]
+            filetypes=[("奥维文件", " ".join(f"*{ext}" for ext in SUPPORTED_EXTS)),
+                       ("所有文件", "*.*")]
         )
-        added = []
-        for f in files:
-            if f not in self.files:
-                self.files.append(f)
-                self.file_listbox.insert(tk.END, f)
-                added.append(f)
-        self._auto_detect_input_crs(added)
+        self._add_paths(files)
 
     def add_folder(self):
         folder = filedialog.askdirectory(title="选择文件夹")
         if folder:
-            added = []
-            for ext in ("*.ovkml", "*.ovkmz", "*.ovjsn", "*.ovobj"):
-                for f in Path(folder).glob(ext):
-                    fp = str(f)
-                    if fp not in self.files:
-                        self.files.append(fp)
-                        self.file_listbox.insert(tk.END, fp)
-                        added.append(fp)
-            self._auto_detect_input_crs(added)
+            try:
+                files = sorted(Path(folder).iterdir(), key=lambda path: path.name.casefold())
+                self._add_paths(path for path in files if path.is_file())
+            except OSError as exc:
+                messagebox.showerror("无法读取文件夹", str(exc))
 
-    def _auto_detect_input_crs(self, added_files):
-        """新增文件中若有自带坐标系的格式（OVKML/OVKMZ/OVJSN），自动回填"输入坐标系"。"""
-        for f in added_files:
-            crs = detect_input_crs(f)
-            if crs is not None:
-                self.input_crs_var.set(crs_to_label(crs))
-                self.status_var.set(f"已自动识别输入坐标系: {crs.value}（来自 {Path(f).name}）")
-                return
+    def _add_paths(self, paths):
+        known = set(self.files)
+        for path in map(Path, paths):
+            if path.suffix.lower() in SUPPORTED_EXTS and path not in known:
+                known.add(path)
+                self.files.append(path)
+                self.file_listbox.insert(tk.END, str(path))
 
     def clear_files(self):
         self.files.clear()
@@ -172,55 +151,76 @@ class MainWindow:
             messagebox.showwarning("提示", "请选择输出目录")
             return
 
-        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        try:
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror("无法使用输出目录", str(exc))
+            return
 
         self.convert_btn.config(state=tk.DISABLED)
         self.progress["maximum"] = len(self.files)
         self.progress["value"] = 0
 
         target_crs = label_to_crs(self.target_crs_var.get())
-        ovobj_src = label_to_crs(self.input_crs_var.get())
-        thread = threading.Thread(
+        fallback_crs = label_to_crs(self.input_crs_var.get())
+        self.worker = threading.Thread(
             target=self._do_convert,
-            args=(list(self.files), self.output_format.get(), output_dir, target_crs, ovobj_src),
+            args=(list(self.files), self.output_format.get(), output_dir, target_crs, fallback_crs),
             daemon=True)
-        thread.start()
+        self.worker.start()
+        self.root.after(50, self._poll_events)
 
-    def _do_convert(self, files, fmt, output_dir, target_crs, ovobj_src):
+    def _do_convert(self, files, fmt, output_dir, target_crs, fallback_crs):
         fmt_list = ["kml", "shp", "dxf"] if fmt == "all" else [fmt]
+        output_names = batch_output_names(files)
         success = 0
-        fail = 0
         errors = []
-        for i, filepath in enumerate(files):
+        skipped_offsets = []
+        for i, filepath in enumerate(files, 1):
+            self.events.put(("progress", i - 1, f"正在处理 {filepath.name}"))
             try:
-                self.root.after(0, lambda v=i, m=f"正在处理: {Path(filepath).name}": self._update_progress(v, m))
-                res = convert_file(filepath, target_crs, ovobj_src, fmt_list, output_dir, sibling_files=files)
-                msg = f"{Path(filepath).name}: 源={res['source_crs'].value} → 目标={res['target_crs'].value}"
-                if res["out_of_china"]:
-                    msg += "（含境外点，未做偏移）"
-                self.root.after(0, lambda m=msg: self.status_var.set(m))
+                result = convert_file(filepath, target_crs, fallback_crs, fmt_list, output_dir,
+                                      output_names=output_names)
+                if result["out_of_china"]:
+                    skipped_offsets.append(filepath.name)
                 success += 1
-            except Exception as e:
-                fail += 1
-                errors.append(f"{Path(filepath).name}: {e}")
-                self.root.after(0, lambda m=f"错误: {Path(filepath).name} - {e}": self.status_var.set(m))
-        self.root.after(0, lambda: self._finish(success, fail, errors))
+            except Exception as exc:
+                errors.append(f"{filepath.name}: {exc}")
+        self.events.put(("finish", success, errors, skipped_offsets))
 
-    def _update_progress(self, value, msg):
-        self.progress["value"] = value
-        self.status_var.set(msg)
+    def _poll_events(self):
+        while True:
+            try:
+                event, *values = self.events.get_nowait()
+            except Empty:
+                self.root.after(50, self._poll_events)
+                return
+            if event == "finish":
+                self._finish(*values)
+                return
+            self.progress["value"], status = values
+            self.status_var.set(status)
 
-    def _finish(self, success, fail, errors=None):
+    def _finish(self, success, errors, skipped_offsets):
+        self.worker = None
+        fail = len(errors)
         self.convert_btn.config(state=tk.NORMAL)
         self.progress["value"] = self.progress["maximum"]
         self.status_var.set(f"完成: 成功 {success}, 失败 {fail}")
         text = f"转换完成\n成功: {success}\n失败: {fail}"
+        if skipped_offsets:
+            text += "\n\n超出坐标偏移适用范围的坐标已保留：" + "、".join(skipped_offsets)
         if errors:
-            # 逐条列出失败原因（如 OVOBJ 线/面无法解析，提示改用文本格式）
             text += "\n\n失败详情：\n" + "\n".join(errors)
             messagebox.showwarning("完成", text)
         else:
             messagebox.showinfo("完成", text)
+
+    def _close(self):
+        if self.worker is not None:
+            messagebox.showinfo("正在转换", "请等待当前批次转换完成。")
+            return
+        self.root.destroy()
 
     def run(self):
         self.root.mainloop()

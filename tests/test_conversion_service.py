@@ -17,7 +17,6 @@ def test_resolve_text_format_uses_detected():
 
 
 def test_resolve_ovobj_uses_default_without_sibling(tmp_path):
-    # 把 ovobj 单独拷到无同名文本格式的目录，确认回落到手动默认值
     lone = tmp_path / "孤立点.ovobj"
     shutil.copy(OVOBJ, lone)
     doc = parse_input(str(lone))
@@ -26,7 +25,6 @@ def test_resolve_ovobj_uses_default_without_sibling(tmp_path):
 
 
 def test_resolve_ovobj_sibling_fallback(tmp_path):
-    # 同目录存在同名 ovkml 时，自动借用其坐标系
     shutil.copy(OVOBJ, tmp_path / "测试点.ovobj")
     shutil.copy(OVKML, tmp_path / "测试点.ovkml")
     target = str(tmp_path / "测试点.ovobj")
@@ -35,11 +33,11 @@ def test_resolve_ovobj_sibling_fallback(tmp_path):
     assert crs == CoordType.CGCS2000
 
 
-def test_convert_file_keep_as_is_writes_kml(tmp_path):
+def test_convert_file_default_writes_standard_kml(tmp_path):
     res = convert_file(OVKML, CoordType.UNKNOWN, CoordType.CGCS2000,
                        ["kml"], str(tmp_path))
     assert res["source_crs"] == CoordType.CGCS2000
-    assert res["target_crs"] == CoordType.CGCS2000
+    assert res["target_crs"] == CoordType.WGS84
     assert (tmp_path / "测试点.ovkml.kml").exists()
 
 
